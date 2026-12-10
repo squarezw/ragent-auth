@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
-import Provider from 'oidc-provider';
+import Provider, { errors } from 'oidc-provider';
 import { accountBridge } from './bridge.js';
 const escape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export function createIdentityServer(config, { Adapter, testTtl } = {}) {
@@ -77,9 +77,13 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
     const path = new URL(req.url,config.issuer).pathname;
     const match = /^\/interaction\/([^/]+)(?:\/(context|register))?$/.exec(path);
     if (!match) return protocol(req,res);
+    const expired = () => {
+      res.writeHead(410, {'Content-Type':'application/json'});
+      return res.end(JSON.stringify({errorCode:'INTERACTION_EXPIRED'}));
+    };
     try {
       const details = await provider.interactionDetails(req,res);
-      if (details.uid !== match[1]) {res.writeHead(400);return res.end('Invalid interaction');}
+      if (details.uid !== match[1]) return expired();
       if (req.method === 'GET' && match[2] === 'context') {
         if (details.prompt.name !== 'login') {res.writeHead(400);return res.end('Invalid interaction');}
         res.setHeader('Content-Type','application/json');
@@ -117,6 +121,7 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
       }
       await provider.interactionFinished(req,res,result,{mergeWithLastSubmission:false});
     } catch (error) {
+      if (error instanceof errors.SessionNotFound) return expired();
       const json = (req.headers.accept || '').includes('application/json');
       if (!res.headersSent) res.writeHead(error.status === 429 ? 429 : 401, {'Content-Type':json?'application/json':'text/plain'});
       res.end(json ? JSON.stringify({errorCode:error.code || 'AUTH_UNAVAILABLE'}) : 'Sign-in unavailable or credentials invalid');
