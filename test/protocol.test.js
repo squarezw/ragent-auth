@@ -166,6 +166,9 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  const registrationBrowser=jarFetch();
  const registrationStart=await registrationBrowser(authUrl());
  const registrationUrl=new URL(registrationStart.headers.get('location'),issuer).href;
+ const staleContext=await fetch(registrationUrl+'/context',{headers:{accept:'application/json'}});
+ assert.equal(staleContext.status,410);
+ assert.equal((await staleContext.json()).errorCode,'INTERACTION_EXPIRED');
  const contextResponse=await registrationBrowser(registrationUrl+'/context');
  assert.equal(contextResponse.status,200);
  const context=await contextResponse.json();assert.ok(context.csrf);
