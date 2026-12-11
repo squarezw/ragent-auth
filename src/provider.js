@@ -75,7 +75,7 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
     // oidc-provider appends an exact script hash only when script-src is present.
     res.setHeader('Content-Security-Policy',`default-src 'none'; script-src 'none'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`);
     const path = new URL(req.url,config.issuer).pathname;
-    const match = /^\/interaction\/([^/]+)(?:\/(context|register))?$/.exec(path);
+    const match = /^\/interaction\/([^/]+)(?:\/(context|register|email-code))?$/.exec(path);
     if (!match) return protocol(req,res);
     const expired = () => {
       res.writeHead(410, {'Content-Type':'application/json'});
@@ -87,7 +87,8 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
       if (req.method === 'GET' && match[2] === 'context') {
         if (details.prompt.name !== 'login') {res.writeHead(400);return res.end('Invalid interaction');}
         res.setHeader('Content-Type','application/json');
-        return res.end(JSON.stringify({csrf:csrf(details.uid),cloudbaseEnvId:config.cloudbaseEnvId || null}));
+        const methods = await bridge.methods();
+        return res.end(JSON.stringify({csrf:csrf(details.uid),cloudbaseEnvId:config.cloudbaseEnvId || null,methods}));
       }
       if (req.method === 'GET' && details.prompt.name === 'consent') {
         await bridge.account(details.session.accountId);
@@ -110,11 +111,29 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
       let raw=''; for await (const chunk of req) { raw+=chunk; if (Buffer.byteLength(raw)>16384) {res.writeHead(413);return res.end();} }
       const form = new URLSearchParams(raw); const actual = Buffer.from(form.get('csrf') || '');const expected=Buffer.from(csrf(details.uid));
       if (actual.length!==expected.length || !timingSafeEqual(actual,expected) || details.prompt.name !== 'login') {res.writeHead(403);return res.end('Invalid interaction');}
-      const account = match[2] === 'register'
-        ? await bridge.register({access_token:form.get('access_token'),username:form.get('username'),password:form.get('password')})
-        : form.has('access_token') ? await bridge.phone({access_token:form.get('access_token')}) : await bridge.password({username:form.get('username'),password:form.get('password')});
+      if (match[2] === 'email-code') {
+        await bridge.emailCode({email:form.get('email')});
+        res.writeHead(200, {'Content-Type':'application/json'});
+        return res.end(JSON.stringify({sent:true}));
+      }
+      let account;
+      let amr = 'pwd';
+      if (form.has('email')) {
+        const credentials = {email:form.get('email'),password:form.get('password')};
+        account = match[2] === 'register'
+          ? await bridge.registerEmail({...credentials,code:form.get('code'),username:form.get('username')})
+          : await bridge.email(credentials);
+      } else if (match[2] === 'register' || form.has('access_token')) {
+        amr = 'sms';
+        const proof = {access_token:form.get('access_token')};
+        account = match[2] === 'register'
+          ? await bridge.register({...proof,username:form.get('username'),password:form.get('password')})
+          : await bridge.phone(proof);
+      } else {
+        account = await bridge.password({username:form.get('username'),password:form.get('password')});
+      }
       // Browser-supplied account IDs are never read.
-      const result = {login:{accountId:account.sub,amr:[form.has('access_token')?'sms':'pwd']}};
+      const result = {login:{accountId:account.sub,amr:[amr]}};
       if ((req.headers.accept || '').includes('application/json')) {
         const redirectTo = await provider.interactionResult(req,res,result,{mergeWithLastSubmission:false});
         res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({redirectTo}));
@@ -123,7 +142,9 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
     } catch (error) {
       if (error instanceof errors.SessionNotFound) return expired();
       const json = (req.headers.accept || '').includes('application/json');
-      if (!res.headersSent) res.writeHead(error.status === 429 ? 429 : 401, {'Content-Type':json?'application/json':'text/plain'});
+      const responseStatus = error.status === 429 ? 429 :
+        error.code && [400,403,409,503].includes(error.status) ? error.status : 401;
+      if (!res.headersSent) res.writeHead(responseStatus, {'Content-Type':json?'application/json':'text/plain'});
       res.end(json ? JSON.stringify({errorCode:error.code || 'AUTH_UNAVAILABLE'}) : 'Sign-in unavailable or credentials invalid');
     }
   });

@@ -35,8 +35,19 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
   res.setHeader('content-type','application/json');
   let raw='';for await(const chunk of req)raw+=chunk;
   const body=raw?JSON.parse(raw):{};
+  if(req.url.endsWith('/methods')) return res.end(JSON.stringify({methods:{emailRegistration:true,emailLogin:true,phoneRegistration:true,phoneLogin:true}}));
+  if(req.url.endsWith('/email-code')){
+    assert.deepEqual(body,{email:'alice@example.test'});
+    return res.end(JSON.stringify({sent:true}));
+  }
   if(disabled){res.writeHead(403);return res.end('{}');}
   if(req.url.endsWith('authenticate-password')){passwordLogins++;if(!['alice','square'].includes(body.username)||body.password!=='valid-password'){res.writeHead(401);return res.end('{}');}selectedSub=body.username==='square'?switchedSub:sub;}
+  else if(req.url.endsWith('/authenticate-email') || req.url.endsWith('/register-email')){
+    assert.equal(body.email,'alice@example.test');
+    assert.equal(body.password,'valid-password');
+    if(req.url.endsWith('/register-email')) assert.equal(body.code,'901234');
+    else assert.equal(body.code,undefined);
+  }
   else if(req.url.endsWith('authenticate-phone')){phoneLogins++;if(body.access_token!=='verified-phone'){res.writeHead(401);return res.end('{}');}}
   else if(req.url.endsWith('register-phone')){if(body.username!=='new_user'||body.password!=='123456'||body.access_token!=='verified-phone'){res.writeHead(400);return res.end('{}');}}
   else if(![sub,switchedSub].some(id=>req.url===`/api/v1/identity/accounts/${id}`)){res.writeHead(404);return res.end('{}');}
@@ -172,6 +183,20 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  const contextResponse=await registrationBrowser(registrationUrl+'/context');
  assert.equal(contextResponse.status,200);
  const context=await contextResponse.json();assert.ok(context.csrf);
+ assert.equal(context.methods.emailLogin,true);
+ const emailForm = (url, fields) => registrationBrowser(url,{method:'POST',headers:{origin:issuer,accept:'application/json','content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:context.csrf,...fields})});
+ const sent=await emailForm(registrationUrl+'/email-code',{email:'alice@example.test'});
+ assert.equal(sent.status,200);
+ assert.deepEqual(await sent.json(),{sent:true});
+ const emailLogin=await authorize(jarFetch(),'review',{email:'alice@example.test',password:'valid-password'});
+ assert.equal(emailLogin.logins,1);
+ const emailJar=jarFetch();
+ const emailStart=await emailJar(authUrl());
+ const emailUrl=new URL(emailStart.headers.get('location'),issuer);
+ const emailContext=await (await emailJar(emailUrl+'/context')).json();
+ const created=await emailJar(emailUrl+'/register',{method:'POST',headers:{origin:issuer,accept:'application/json','content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:emailContext.csrf,email:'alice@example.test',username:'alice',code:'901234',password:'valid-password'})});
+ assert.equal(created.status,200);
+ assert.ok((await created.json()).redirectTo);
  const invalidRegistration=await registrationBrowser(registrationUrl+'/register',{method:'POST',headers:{origin:issuer,accept:'application/json','content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:context.csrf,username:'new_user',password:'bad',access_token:'verified-phone'})});
  assert.equal(invalidRegistration.status,401);assert.equal((await invalidRegistration.json()).errorCode,'AUTH_UNAVAILABLE');
  const registration=await registrationBrowser(registrationUrl+'/register',{method:'POST',headers:{origin:issuer,accept:'application/json','content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:context.csrf,username:'new_user',password:'123456',access_token:'verified-phone'})});
