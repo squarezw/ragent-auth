@@ -13,6 +13,14 @@ export async function postgresAdapter(url) {
         ON CONFLICT(model,id) DO UPDATE SET payload=EXCLUDED.payload,expires_at=EXCLUDED.expires_at`, [this.name,id,payload,expiresIn]);
     }
     async find(id) { return (await pool.query('SELECT payload FROM identity_oidc.artifacts WHERE model=$1 AND id=$2 AND expires_at>NOW()', [this.name,id])).rows[0]?.payload; }
+    async findMcpGrants(accountId, resource, workspaceBinding) {
+      const result = await pool.query(
+        `SELECT id, payload FROM identity_oidc.artifacts
+         WHERE model='Grant' AND expires_at>NOW() AND payload->>'accountId'=$1
+           AND (payload->'resources') ? $2 AND (payload->'resources') ? $3
+         ORDER BY expires_at DESC, id`, [accountId, resource, workspaceBinding]);
+      return result.rows;
+    }
     async findByUid(uid) { return (await pool.query("SELECT payload FROM identity_oidc.artifacts WHERE model=$1 AND payload->>'uid'=$2 AND expires_at>NOW()", [this.name,uid])).rows[0]?.payload; }
     async consume(id) {
       const result = await pool.query(`UPDATE identity_oidc.artifacts SET payload=jsonb_set(payload,'{consumed}',to_jsonb(EXTRACT(EPOCH FROM NOW())::bigint)) WHERE model=$1 AND id=$2 AND expires_at>NOW() AND NOT(payload ? 'consumed')`, [this.name,id]);

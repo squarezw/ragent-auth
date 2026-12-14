@@ -29,6 +29,7 @@ export function accountBridge(config) {
     password: body => accountCall('/authenticate-password', body),
     phone: body => accountCall('/authenticate-phone', body),
     register: body => accountCall('/register-phone', body),
+    workspaces: sub => call(`/accounts/${encodeURIComponent(sub)}/workspaces`),
     account: sub => accountCall(`/accounts/${encodeURIComponent(sub)}`),
   };
 }

@@ -1,3 +1,4 @@
+import { readMcpConfig } from './mcp.js';
 export function readConfig(env = process.env) {
   if (env.IDENTITY_ENABLED !== 'true') return null;
   const required = (key) => { if (!env[key]) throw new Error(`Missing ${key}`); return env[key]; };
@@ -32,5 +33,5 @@ export function readConfig(env = process.env) {
   if (interactionUiPath && (!interactionUiPath.startsWith('/') || interactionUiPath.startsWith('//') || /[?#\\]/.test(interactionUiPath) || interactionUiPath.startsWith('/interaction'))) throw new Error('Invalid same-origin interaction UI path');
   const cloudbaseEnvId = env.CLOUDBASE_ENV_ID || '';
   if (cloudbaseEnvId && !/^[a-z0-9-]+$/i.test(cloudbaseEnvId)) throw new Error('Invalid CloudBase environment');
-  return { bindHost, interactionUiPath, cloudbaseEnvId, issuer: issuer.href.replace(/\/$/, ''), bridge: bridge.href.replace(/\/$/, ''), serviceToken, cookieKeys, jwks, clients, databaseUrl: required('IDENTITY_DATABASE_URL'), production, port };
+  return { ...readMcpConfig(env, clients), bindHost, interactionUiPath, cloudbaseEnvId, issuer: issuer.href.replace(/\/$/, ''), bridge: bridge.href.replace(/\/$/, ''), serviceToken, cookieKeys, jwks, clients, databaseUrl: required('IDENTITY_DATABASE_URL'), production, port };
 }

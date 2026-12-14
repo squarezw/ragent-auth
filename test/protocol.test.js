@@ -11,6 +11,9 @@ class MemoryAdapter {
   constructor(name){this.name=name;}
   async upsert(id,payload,ttl){MemoryAdapter.records.set(this.name+id,{payload:structuredClone(payload),exp:Date.now()+ttl*1000,ttl});}
   async find(id){const r=MemoryAdapter.records.get(this.name+id);return r&&r.exp>Date.now()?structuredClone(r.payload):undefined;}
+  async findMcpGrants(subject,resource,binding){
+    return [...MemoryAdapter.records].filter(([k,r])=>k.startsWith('Grant') && r.exp>Date.now() && r.payload.accountId===subject && r.payload.resources?.[resource] && r.payload.resources[binding]).map(([k,r])=>({id:k.slice(5),payload:r.payload}));
+  }
   async findByUid(uid){for(const [k,v] of MemoryAdapter.records)if(k.startsWith(this.name)&&v.payload.uid===uid&&v.exp>Date.now())return structuredClone(v.payload);}
   async consume(id){const r=MemoryAdapter.records.get(this.name+id);if(!r||r.payload.consumed)throw Error('consumed');r.payload.consumed=Math.floor(Date.now()/1000);}
   async destroy(id){MemoryAdapter.records.delete(this.name+id);}
@@ -40,6 +43,7 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
     assert.deepEqual(body,{email:'alice@example.test'});
     return res.end(JSON.stringify({sent:true}));
   }
+  if(req.url.endsWith('/workspaces')) return res.end(JSON.stringify({workspaces:[{id:7,name:'Example'}]}));
   if(disabled){res.writeHead(403);return res.end('{}');}
   if(req.url.endsWith('authenticate-password')){passwordLogins++;if(!['alice','square'].includes(body.username)||body.password!=='valid-password'){res.writeHead(401);return res.end('{}');}selectedSub=body.username==='square'?switchedSub:sub;}
   else if(req.url.endsWith('/authenticate-email') || req.url.endsWith('/register-email')){
@@ -59,9 +63,14 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  const key={...privateKey.export({format:'jwk'}),kid:'fixture-key',alg:'RS256',use:'sig'};
  const reserve=createServer();const issuer=await listen(reserve);await close(reserve);
  const clients=['review','convert'].map(id=>({client_id:id,client_secret:`${id}-fixture-secret-012345678901234567890`,redirect_uris:[`https://${id}.example/callback`],grant_types:['authorization_code'],response_types:['code'],token_endpoint_auth_method:'client_secret_basic'}));
+ const resource = 'http://127.0.0.1:8010/mcp';
+ clients.push({client_id:'external',redirect_uris:['https://review.example/mcp'],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'});
  const storage=process.env.IDENTITY_TEST_DATABASE_URL?await postgresAdapter(process.env.IDENTITY_TEST_DATABASE_URL):null;
  if(storage)t.after(()=>storage.close());
- const {server}=createIdentityServer({issuer,bridge,serviceToken,cookieKeys:['cookie-key-fixture-independent-01234567890123456789'],jwks:{keys:[key]},clients,production:false},{Adapter:storage?.Adapter || MemoryAdapter,testTtl});
+ const newServer=()=>createIdentityServer({mcpClientIds:['external'],mcpResource:resource,issuer,bridge,serviceToken,cookieKeys:['cookie-key-fixture-independent-01234567890123456789'],jwks:{keys:[key]},clients,production:false},{Adapter:storage?.Adapter || MemoryAdapter,testTtl});
+ let {server}=newServer();
+ // The restart test replaces the listener at the same address.
+ server.maxRequestsPerSocket=1;
  await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));t.after(()=>close(server));
  const sessionCookies=[];
  const browser=jarFetch(cookie=>sessionCookies.push(cookie));
@@ -100,8 +109,143 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  }
  async function token(code,client='review',codeVerifier=verifier){return fetch(issuer+'/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',authorization:'Basic '+Buffer.from(`${client}:${clients.find(c=>c.client_id===client).client_secret}`).toString('base64')},body:new URLSearchParams({grant_type:'authorization_code',code,redirect_uri:`https://${client}.example/callback`,code_verifier:codeVerifier})});}
  const discovery=await fetch(issuer+'/.well-known/openid-configuration').then(r=>r.json());
- assert.deepEqual(discovery.response_types_supported,['code']);assert.ok(!discovery.registration_endpoint);assert.deepEqual(discovery.code_challenge_methods_supported,['S256']);
+ assert.deepEqual(discovery.response_types_supported,['code']);assert.equal(discovery.registration_endpoint,issuer+'/reg');assert.deepEqual(discovery.code_challenge_methods_supported,['S256']);
  const first=await authorize(browser);assert.equal(first.logins,1);assert.equal(passwordLogins,1);
+ if (!testTtl) {
+  const redirect='https://review.example/mcp';
+  let url=authUrl('external',{scope:'openid offline_access mcp:employees',resource,redirect_uri:redirect});
+  async function advance() {
+   for(let i=0;i<8;i++) {
+    const r=await browser(url), location=r.headers.get('location');
+    if (!location) {assert.equal(r.status,200);return r.text();}
+    url=new URL(location,issuer).href;
+    if(url.startsWith(redirect)) return '';
+   }
+   assert.fail('MCP redirect loop');
+  }
+  const discover=await fetch(issuer+'/.well-known/oauth-authorization-server').then(r=>r.json());
+  assert.equal(discover.issuer,issuer);
+  const deniedUrl=url;
+  const badResource=await browser(authUrl('external',{scope:'openid mcp:employees',resource:'https://unregistered.example/mcp',redirect_uri:redirect}));
+  assert.ok(badResource.status===400 || new URL(badResource.headers.get('location'),issuer).searchParams.has('error'));
+  const html=await advance();assert.match(html,/同意授权/);assert.match(html,/允许离线访问/);
+  const csrf=/name="csrf" value="([^"]+)"/.exec(html)[1];
+  assert.equal((await browser(url)).headers.get('referrer-policy'),'strict-origin');
+  const decide=workspace=>browser(url,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf,decision:'allow',workspace})});
+  assert.equal((await decide('123')).status,403);
+  const approved=await decide('7');assert.equal(approved.status,303,await approved.clone().text());
+  url=new URL(approved.headers.get('location'),issuer).href;
+  await advance();const code=new URL(url).searchParams.get('code');assert.ok(code,url);
+  const exchange=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:'external',grant_type:'authorization_code',code,code_verifier:verifier,redirect_uri:redirect,resource})});
+  const credentials=await exchange.json();assert.equal(exchange.status,200,JSON.stringify(credentials));
+  assert.ok(credentials.refresh_token);
+  const refresh=(refresh_token,extra={})=>fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:'external',grant_type:'refresh_token',refresh_token,resource,...extra})});
+  const alien=await refresh(credentials.refresh_token,{client_id:'review'});
+  assert.equal((await alien.json()).error,'invalid_client');
+  const rotatedResponse=await refresh(credentials.refresh_token);
+  const rotated=await rotatedResponse.json();assert.equal(rotatedResponse.status,200,JSON.stringify(rotated));
+  assert.ok(rotated.refresh_token);assert.notEqual(rotated.refresh_token,credentials.refresh_token);
+  const check=async(value,auth=serviceToken)=>fetch(issuer+'/mcp/introspect',{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify({token:value})});
+  assert.equal((await check(credentials.access_token,'bad')).status,401);
+  const info=await (await check(credentials.access_token)).json();assert.equal(info.active,true,JSON.stringify(info));
+  const manage=(subject,id='',auth=serviceToken)=>fetch(issuer+'/mcp/connections'+(id?'/'+id:'')+'?subject='+subject,{method:id?'DELETE':'GET',headers:{Authorization:'Bearer '+auth}});
+  assert.equal((await manage(sub,'','bad')).status,401);
+  assert.equal((await manage('broken')).status,400);
+  assert.deepEqual(await (await manage(switchedSub)).json(),{connections:[]});
+  assert.equal((await manage(switchedSub,info.grant_id)).status,404);
+  const list=await (await manage(sub)).json();
+  assert.equal(list.connections.length,1,JSON.stringify(list));
+  const entry=list.connections[0];
+  assert.equal(entry.id,info.grant_id);assert.equal(entry.workspace_id,7);assert.equal(entry.client_id,'external');
+  assert.deepEqual(entry.scopes,['mcp:employees','offline_access']);
+  assert.ok(Date.parse(entry.expires_at)>Date.parse(entry.created_at));
+  const rotatedInfo=await (await check(rotated.access_token)).json();
+  assert.equal(rotatedInfo.grant_id,info.grant_id);assert.equal(rotatedInfo.workspace_id,7);
+  assert.equal(info.workspace_id,7);assert.equal(info.ragent_user_id,42);assert.equal(info.aud,resource);assert.equal(info.scope,'mcp:employees');
+  assert.deepEqual(await (await check(credentials.id_token)).json(),{active:false});
+  url=deniedUrl;
+  const declineHtml=await advance();
+  const declineCsrf=/name="csrf" value="([^"]+)"/.exec(declineHtml)[1];
+  const declined=await browser(url,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:declineCsrf,decision:'deny'})});
+  url=new URL(declined.headers.get('location'),issuer).href;
+  await advance();
+  assert.equal(new URL(url).searchParams.get('error'),'access_denied');
+  // A separately approved offline session can disconnect via the public revocation endpoint.
+  url=deniedUrl;
+  const secondHtml=await advance();
+  const secondCsrf=/name="csrf" value="([^"]+)"/.exec(secondHtml)[1];
+  const secondApproval=await browser(url,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:secondCsrf,decision:'allow',workspace:'7'})});
+  url=new URL(secondApproval.headers.get('location'),issuer).href;
+  await advance();
+  const secondCode=new URL(url).searchParams.get('code');
+  const second=await (await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:'external',grant_type:'authorization_code',code:secondCode,code_verifier:verifier,redirect_uri:redirect,resource})})).json();
+  assert.ok(second.refresh_token);
+  const revoked=await fetch(discover.revocation_endpoint,{method:'POST',body:new URLSearchParams({client_id:'external',token:second.refresh_token,token_type_hint:'refresh_token'})});
+  assert.equal(revoked.status,200);
+  assert.deepEqual(await (await check(second.access_token)).json(),{active:false});
+  assert.equal((await (await refresh(second.refresh_token)).json()).error,'invalid_grant');
+  url=deniedUrl;
+  const thirdHtml=await advance();
+  const thirdCsrf=/name="csrf" value="([^"]+)"/.exec(thirdHtml)[1];
+  const thirdApproval=await browser(url,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:thirdCsrf,decision:'allow',workspace:'7'})});
+  url=new URL(thirdApproval.headers.get('location'),issuer).href;await advance();
+  const third=await (await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:'external',grant_type:'authorization_code',code:new URL(url).searchParams.get('code'),code_verifier:verifier,redirect_uri:redirect,resource})})).json();
+  const thirdInfo=await (await check(third.access_token)).json();
+  assert.equal((await manage(sub,thirdInfo.grant_id)).status,204);
+  assert.deepEqual(await (await check(third.access_token)).json(),{active:false});
+  assert.equal((await (await refresh(third.refresh_token)).json()).error,'invalid_grant');
+  assert.equal((await (await manage(sub)).json()).connections.length,1);
+  const replay=await refresh(credentials.refresh_token);
+  assert.equal((await replay.json()).error,'invalid_grant');
+  assert.equal((await (await refresh(rotated.refresh_token)).json()).error,'invalid_grant');
+  assert.deepEqual(await (await check(rotated.access_token)).json(),{active:false});
+  assert.deepEqual(await (await check(credentials.access_token)).json(),{active:false});
+  // RFC 7591 registration used by MCP SDK clients: loopback public clients only.
+  const loopback='http://127.0.0.1:41239/mcp/oauth/callback';
+  const proposed={redirect_uris:[loopback],client_name:'WorkBuddy (ragent)',token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code'],application_type:'native'};
+  const registrationResponse=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(proposed)});
+  const registered=await registrationResponse.json();assert.equal(registrationResponse.status,201,JSON.stringify(registered));
+  assert.match(registered.client_id,/^mcp-[A-Za-z0-9_-]{32}$/);assert.deepEqual(registered.redirect_uris,[loopback]);assert.equal(registered.token_endpoint_auth_method,'none');
+  const badRedirect=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...proposed,redirect_uris:['https://untrusted.example/callback']})});
+  assert.equal(badRedirect.status,400);
+  assert.equal((await badRedirect.json()).error,'invalid_redirect_uri');
+  const badAuth=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...proposed,token_endpoint_auth_method:'client_secret_basic'})});
+  assert.equal(badAuth.status,400);
+  let dcrUrl=authUrl(registered.client_id,{scope:'openid offline_access mcp:employees',resource,redirect_uri:loopback});
+  let dcrHtml='';
+  for(let i=0;i<8;i++){
+   const r=await browser(dcrUrl),loc=r.headers.get('location');
+   if(!loc){assert.equal(r.status,200);dcrHtml=await r.text();break;}
+   dcrUrl=new URL(loc,issuer).href;
+   if(dcrUrl.startsWith(loopback))break;
+  }
+  assert.match(dcrHtml,/同意授权/);
+  const consentPage=await browser(dcrUrl);
+  assert.ok(consentPage.headers.get('content-security-policy').includes(new URL(loopback).origin));
+  const approvedDcr=await browser(dcrUrl,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({decision:'allow',workspace:'7',csrf:/name="csrf" value="([^"]+)"/.exec(dcrHtml)[1]})});
+  const resume=await browser(new URL(approvedDcr.headers.get('location'),issuer));
+  const callback=new URL(resume.headers.get('location'));
+  assert.equal(callback.origin+callback.pathname,loopback);
+  const exchanged=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,grant_type:'authorization_code',code:callback.searchParams.get('code'),code_verifier:verifier,redirect_uri:loopback,resource})});
+  assert.equal(exchanged.status,200);
+  const dcrTokens=await exchanged.json();
+  assert.equal((await (await check(dcrTokens.access_token)).json()).workspace_id,7);
+  if (!testTtl) {
+   await close(server);
+   ({server}=newServer());
+   await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));
+   const persisted=await (await check(dcrTokens.access_token)).json();
+   assert.equal(persisted.active,true);
+   const continued=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,grant_type:'refresh_token',refresh_token:dcrTokens.refresh_token,resource})});
+   assert.equal(continued.status,200);
+   const renewed=await (await check((await continued.json()).access_token)).json();
+   assert.equal(renewed.grant_id,persisted.grant_id);
+   assert.equal(renewed.workspace_id,7);
+  }
+  const repeat=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(proposed)});
+  assert.equal(repeat.status,201);
+  assert.notEqual((await repeat.json()).client_id,registered.client_id);
+ }
  const tr=await token(first.code);const tokens=await tr.json();assert.equal(tr.status,200,JSON.stringify(tokens));
  const verified=await jwtVerify(tokens.id_token,await importJWK(publicKey.export({format:'jwk'}),'RS256'),{issuer,audience:'review'});assert.equal(verified.payload.sub,sub);assert.equal(verified.payload.nonce,'fixture-nonce');
  assert.equal(tokens.expires_in,testTtl || 600);
