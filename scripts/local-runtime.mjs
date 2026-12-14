@@ -31,7 +31,7 @@ for (const port of [8020, 8021]) {
   if (occupied) { console.error(`Local port ${port} already occupied; existing service unchanged.`); process.exit(1); }
 }
 
-const protocol = /^\/(?:\.well-known(?:\/|$)|auth(?:\/|$)|token(?:\/|$)|me(?:\/|$)|jwks(?:\/|$)|interaction(?:\/|$)|session(?:\/|$)|request(?:\/|$))/;
+const protocol = /^\/(?:reg(?:\/|$)|\.well-known(?:\/|$)|auth(?:\/|$)|token(?:\/|$)|me(?:\/|$)|jwks(?:\/|$)|interaction(?:\/|$)|session(?:\/|$)|request(?:\/|$))/;
 const loginUI = /^\/(?:identity-login\/?$|forgot-password\/?$|reset-password\/?$|_next\/|favicon\.ico$|api\/system\/?$|api\/oss\/system\/|api\/v1\/password\/(?:forgot|verify-token|reset)\/?$)/;
 const proxy = http.createServer((req, res) => {
   const pathname = new URL(req.url, 'http://127.0.0.1:8021').pathname;
