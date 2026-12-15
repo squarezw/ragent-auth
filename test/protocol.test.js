@@ -71,7 +71,12 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  let {server}=newServer();
  // The restart test replaces the listener at the same address.
  server.maxRequestsPerSocket=1;
- await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));t.after(()=>close(server));
+ // Each issuer instance owns its connections, including across same-port restarts.
+ const listenIssuer = server => {
+  server.maxRequestsPerSocket = 1;
+  return new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));
+ };
+ await listenIssuer(server);t.after(()=>close(server));
  const sessionCookies=[];
  const browser=jarFetch(cookie=>sessionCookies.push(cookie));
  const verifier=randomBytes(32).toString('base64url');const challenge=createHash('sha256').update(verifier).digest('base64url');
@@ -233,7 +238,7 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
   if (!testTtl) {
    await close(server);
    ({server}=newServer());
-   await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));
+   await listenIssuer(server);
    const persisted=await (await check(dcrTokens.access_token)).json();
    assert.equal(persisted.active,true);
    const continued=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,...(cloud?{client_secret:registered.client_secret}:{}),grant_type:'refresh_token',refresh_token:dcrTokens.refresh_token,resource})});
