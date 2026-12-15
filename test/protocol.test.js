@@ -71,7 +71,12 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
  let {server}=newServer();
  // The restart test replaces the listener at the same address.
  server.maxRequestsPerSocket=1;
- await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));t.after(()=>close(server));
+ // Each issuer instance owns its connections, including across same-port restarts.
+ const listenIssuer = server => {
+  server.maxRequestsPerSocket = 1;
+  return new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));
+ };
+ await listenIssuer(server);t.after(()=>close(server));
  const sessionCookies=[];
  const browser=jarFetch(cookie=>sessionCookies.push(cookie));
  const verifier=randomBytes(32).toString('base64url');const challenge=createHash('sha256').update(verifier).digest('base64url');
@@ -200,43 +205,43 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
   assert.equal((await (await refresh(rotated.refresh_token)).json()).error,'invalid_grant');
   assert.deepEqual(await (await check(rotated.access_token)).json(),{active:false});
   assert.deepEqual(await (await check(credentials.access_token)).json(),{active:false});
-  // RFC 7591 registration used by MCP SDK clients: loopback public clients only.
-  const loopback='http://127.0.0.1:41239/mcp/oauth/callback';
-  const proposed={redirect_uris:[loopback],client_name:'WorkBuddy (ragent)',token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code'],application_type:'native'};
+  for (const cloud of [false,true]) {
+  const redirect=cloud ? 'https://tenant.workbuddy.cn/mcp/oauth/callback' : 'http://127.0.0.1:41239/mcp/oauth/callback';
+  const proposed={redirect_uris:[redirect],client_name:cloud?'WorkBuddy Connector':'WorkBuddy (ragent)',token_endpoint_auth_method:cloud?'client_secret_post':'none',grant_types:['authorization_code','refresh_token'],response_types:['code'],application_type:'native'};
   const registrationResponse=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(proposed)});
   const registered=await registrationResponse.json();assert.equal(registrationResponse.status,201,JSON.stringify(registered));
-  assert.match(registered.client_id,/^mcp-[A-Za-z0-9_-]{32}$/);assert.deepEqual(registered.redirect_uris,[loopback]);assert.equal(registered.token_endpoint_auth_method,'none');
+  assert.match(registered.client_id,/^mcp-[A-Za-z0-9_-]{32}$/);assert.deepEqual(registered.redirect_uris,[redirect]);assert.equal(registered.token_endpoint_auth_method,proposed.token_endpoint_auth_method);
   const badRedirect=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...proposed,redirect_uris:['https://untrusted.example/callback']})});
   assert.equal(badRedirect.status,400);
   assert.equal((await badRedirect.json()).error,'invalid_redirect_uri');
-  const badAuth=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...proposed,token_endpoint_auth_method:'client_secret_basic'})});
+  const badAuth=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...proposed,token_endpoint_auth_method:'private_key_jwt'})});
   assert.equal(badAuth.status,400);
-  let dcrUrl=authUrl(registered.client_id,{scope:'openid offline_access mcp:employees',resource,redirect_uri:loopback});
+  let dcrUrl=authUrl(registered.client_id,{scope:'openid offline_access mcp:employees',resource,redirect_uri:redirect});
   let dcrHtml='';
   for(let i=0;i<8;i++){
    const r=await browser(dcrUrl),loc=r.headers.get('location');
    if(!loc){assert.equal(r.status,200);dcrHtml=await r.text();break;}
    dcrUrl=new URL(loc,issuer).href;
-   if(dcrUrl.startsWith(loopback))break;
+   if(dcrUrl.startsWith(redirect))break;
   }
   assert.match(dcrHtml,/同意授权/);
   const consentPage=await browser(dcrUrl);
-  assert.ok(consentPage.headers.get('content-security-policy').includes(new URL(loopback).origin));
+  assert.ok(consentPage.headers.get('content-security-policy').includes(new URL(redirect).origin));
   const approvedDcr=await browser(dcrUrl,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({decision:'allow',workspace:'7',csrf:/name="csrf" value="([^"]+)"/.exec(dcrHtml)[1]})});
   const resume=await browser(new URL(approvedDcr.headers.get('location'),issuer));
   const callback=new URL(resume.headers.get('location'));
-  assert.equal(callback.origin+callback.pathname,loopback);
-  const exchanged=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,grant_type:'authorization_code',code:callback.searchParams.get('code'),code_verifier:verifier,redirect_uri:loopback,resource})});
+  assert.equal(callback.origin+callback.pathname,redirect);
+  const exchanged=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,...(cloud?{client_secret:registered.client_secret}:{}),grant_type:'authorization_code',code:callback.searchParams.get('code'),code_verifier:verifier,redirect_uri:redirect,resource})});
   assert.equal(exchanged.status,200);
   const dcrTokens=await exchanged.json();
   assert.equal((await (await check(dcrTokens.access_token)).json()).workspace_id,7);
   if (!testTtl) {
    await close(server);
    ({server}=newServer());
-   await new Promise(resolve=>server.listen(new URL(issuer).port,'127.0.0.1',resolve));
+   await listenIssuer(server);
    const persisted=await (await check(dcrTokens.access_token)).json();
    assert.equal(persisted.active,true);
-   const continued=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,grant_type:'refresh_token',refresh_token:dcrTokens.refresh_token,resource})});
+   const continued=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,...(cloud?{client_secret:registered.client_secret}:{}),grant_type:'refresh_token',refresh_token:dcrTokens.refresh_token,resource})});
    assert.equal(continued.status,200);
    const renewed=await (await check((await continued.json()).access_token)).json();
    assert.equal(renewed.grant_id,persisted.grant_id);
@@ -245,6 +250,7 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
   const repeat=await fetch(discover.registration_endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(proposed)});
   assert.equal(repeat.status,201);
   assert.notEqual((await repeat.json()).client_id,registered.client_id);
+  }
  }
  const tr=await token(first.code);const tokens=await tr.json();assert.equal(tr.status,200,JSON.stringify(tokens));
  const verified=await jwtVerify(tokens.id_token,await importJWK(publicKey.export({format:'jwk'}),'RS256'),{issuer,audience:'review'});assert.equal(verified.payload.sub,sub);assert.equal(verified.payload.nonce,'fixture-nonce');

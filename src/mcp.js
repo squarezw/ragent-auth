@@ -43,9 +43,9 @@ export function mcpSupport(config, bridge, Adapter) {
   async function client(id) {
     if (!resource || typeof id !== 'string') return false;
     if (configured.has(id)) return staticMcp.has(id);
-    // Only the restricted MCP registration endpoint writes public clients here.
+    // Only the restricted MCP registration endpoint writes dynamic clients here.
     const record = await registrations.find(id);
-    return record?.client_id === id && record.token_endpoint_auth_method === 'none';
+    return id.startsWith('mcp-') && record?.client_id === id;
   }
   function scopes(params) {
     const requested = String(params.scope || '').split(' ').filter(Boolean);
@@ -184,9 +184,6 @@ ${offline ? '<aside><strong>允许离线访问</strong><br>你离开后，客户
   }}};
 }
 
-// MCP SDK clients require RFC 7591 dynamic registration. Only loopback public
-// clients are accepted, and each one is registered as an MCP client so that
-// consent, introspection and resource indicators apply to it.
 const registrationTtl = 604800;
 const loopbackHosts = ['localhost','127.0.0.1','[::1]'];
 export function mcpRegistration(Adapter) {
@@ -203,8 +200,17 @@ export function mcpRegistration(Adapter) {
     if (!Array.isArray(uris) || !uris.length || uris.length>4 || uris.some(u=>typeof u!=='string')) return reject(res, 'invalid_redirect_uri');
     let urls;
     try {urls=uris.map(u=>new URL(u));} catch {return reject(res, 'invalid_redirect_uri');}
-    if (urls.some(u=>u.protocol!=='http:' || !loopbackHosts.includes(u.hostname) || u.hash || u.username || u.password || u.search)) return reject(res, 'invalid_redirect_uri');
-    if (body.token_endpoint_auth_method !== 'none' ||
+    if (urls.some(u=>u.hash || u.username || u.password || u.href.includes('*'))) return reject(res, 'invalid_redirect_uri');
+    const desktop = urls.every(u=>u.protocol==='http:' && loopbackHosts.includes(u.hostname) && !u.search);
+    const cloud = ['CodeBuddy','WorkBuddy Connector'].includes(body.client_name) && urls.every(u=>
+      u.protocol==='https:' && !u.port && (
+        ['copilot.tencent.com','staging-codebuddy.tencent.com'].includes(u.hostname) ||
+        ['.workbuddy.cn','.codebuddy.cn','.workbuddy.ai'].some(suffix=>u.hostname.endsWith(suffix))
+      )
+    );
+    if (!desktop && !cloud) return reject(res, 'invalid_redirect_uri');
+    const method = body.token_endpoint_auth_method ?? (cloud ? 'client_secret_basic' : undefined);
+    if (!(cloud ? ['none','client_secret_basic','client_secret_post'].includes(method) : method==='none') ||
         (body.grant_types && (!Array.isArray(body.grant_types) || body.grant_types.some(g=>!['authorization_code','refresh_token'].includes(g)))) ||
         (body.response_types && (!Array.isArray(body.response_types) || body.response_types.some(r=>r!=='code')))) return reject(res);
     const clientId = 'mcp-'+randomBytes(24).toString('base64url');
@@ -214,10 +220,15 @@ export function mcpRegistration(Adapter) {
       redirect_uris:uris,
       grant_types:['authorization_code','refresh_token'],
       response_types:['code'],
-      token_endpoint_auth_method:'none',
-      application_type:body.application_type === 'web' ? 'web' : 'native',
+      token_endpoint_auth_method:method,
+      application_type:cloud || body.application_type === 'web' ? 'web' : 'native',
       client_id_issued_at:Math.floor(Date.now()/1000),
     };
+    if (method!=='none') {
+      metadata.client_secret=randomBytes(32).toString('base64url');
+      metadata.client_secret_expires_at=metadata.client_id_issued_at+registrationTtl;
+    }
+    res.setHeader('Cache-Control','no-store');
     await adapter.upsert(clientId,metadata,registrationTtl);
     res.writeHead(201);
     return res.end(JSON.stringify(metadata));
