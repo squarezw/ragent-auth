@@ -227,8 +227,15 @@ for (const testTtl of [undefined, 1]) test(`real OIDC protocol; ${testTtl ? 'sho
   assert.match(dcrHtml,/同意授权/);
   const consentPage=await browser(dcrUrl);
   assert.ok(consentPage.headers.get('content-security-policy').includes(new URL(redirect).origin));
+  const pageHtml=await consentPage.text();
+  const scriptNonce=/<script nonce="([^"]+)">/.exec(pageHtml)[1];
+  assert.ok(consentPage.headers.get('content-security-policy').includes("script-src 'nonce-"+scriptNonce+"'"));
+  assert.match(pageHtml,/请返回发起连接的客户端查看结果/);
   const approvedDcr=await browser(dcrUrl,{method:'POST',headers:{origin:issuer,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({decision:'allow',workspace:'7',csrf:/name="csrf" value="([^"]+)"/.exec(dcrHtml)[1]})});
   const resume=await browser(new URL(approvedDcr.headers.get('location'),issuer));
+  const stale=await browser(dcrUrl,{headers:{accept:'text/html'}});
+  assert.equal(stale.status,410);
+  assert.match(await stale.text(),/链接已使用或已过期/);
   const callback=new URL(resume.headers.get('location'));
   assert.equal(callback.origin+callback.pathname,redirect);
   const exchanged=await fetch(issuer+'/token',{method:'POST',body:new URLSearchParams({client_id:registered.client_id,...(cloud?{client_secret:registered.client_secret}:{}),grant_type:'authorization_code',code:callback.searchParams.get('code'),code_verifier:verifier,redirect_uri:redirect,resource})});

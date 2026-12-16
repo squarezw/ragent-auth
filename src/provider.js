@@ -107,6 +107,10 @@ export function createIdentityServer(config, { Adapter, testTtl } = {}) {
     const match = /^\/interaction\/([^/]+)(?:\/(context|register|email-code))?$/.exec(path);
     if (!match) return protocol(req,res);
     const expired = () => {
+      if (!match[2] && req.headers.accept?.includes('text/html') && !req.headers.accept.includes('application/json')) {
+        res.writeHead(410, {'Content-Type':'text/html; charset=utf-8'});
+        return res.end('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>链接已使用或已过期</title><h1>链接已使用或已过期</h1><p>请返回发起请求的客户端查看结果。如未完成，请从客户端重新发起请求。</p></html>');
+      }
       res.writeHead(410, {'Content-Type':'application/json'});
       return res.end(JSON.stringify({errorCode:'INTERACTION_EXPIRED'}));
     };
