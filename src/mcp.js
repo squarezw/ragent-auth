@@ -66,7 +66,7 @@ export function mcpSupport(config, bridge, Adapter) {
       res.setHeader('Content-Type','text/html; charset=utf-8');
       const nonce = randomBytes(18).toString('base64');
       const policy = res.getHeader('Content-Security-Policy');
-      res.setHeader('Content-Security-Policy', policy + "; style-src 'nonce-" + nonce + "'");
+      res.setHeader('Content-Security-Policy', policy.replace("script-src 'none'", "script-src 'nonce-" + nonce + "'") + "; style-src 'nonce-" + nonce + "'");
       return res.end(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>授权连接 RAgent</title>
@@ -101,7 +101,29 @@ ${offline ? '<aside><strong>允许离线访问</strong><br>你离开后，客户
 <label for="workspace">授权工作区</label>
 <select id="workspace" name="workspace" ${options ? '' : 'disabled'}>${options || '<option>暂无可授权的工作区</option>'}</select>
 <footer><button name="decision" value="deny">拒绝</button><button name="decision" value="allow" ${options ? '' : 'disabled'}>同意授权</button></footer>
-</form></main></body></html>`);
+</form>
+<p role="status" hidden></p>
+<script nonce="${nonce}">
+const form = document.querySelector('form');
+const notice = document.querySelector('[role=status]');
+function returnToClient() {
+  notice.textContent = '请返回发起连接的客户端查看结果。如果仍未连接，请从客户端重新发起授权。';
+}
+form.addEventListener('submit', event => {
+  if (form.hidden) {
+    event.preventDefault();
+    return;
+  }
+  // Keep the submitter enabled so the native POST includes its decision.
+  form.hidden = true;
+  notice.hidden = false;
+  notice.textContent = '正在提交，请勿重复操作…';
+  setTimeout(returnToClient, 3000);
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && form.hidden) returnToClient();
+});
+</script></main></body></html>`);
 
     }
     const workspace = workspaces.find(w => String(w.id) === form.get('workspace') && Number.isSafeInteger(w.id) && w.id > 0);
